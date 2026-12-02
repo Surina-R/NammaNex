@@ -133,18 +133,29 @@ def me(user=Depends(current_user)):
 
 @app.post("/api/reports")
 def create_report(data:ReportIn,user=Depends(current_user)):
-    category,department,reason=classify(data.description)
+    description=data.description.strip()
+    location=data.location.strip()
+    language=data.language.strip() or "English"
+    category,department,reason=classify(description)
     with db() as c:
         rows=c.execute("SELECT ticket,description,location FROM reports WHERE category=?",(category,)).fetchall()
         duplicate=None
+        # Only flag likely duplicates at the same normalized location. Ignore common
+        # words so unrelated reports do not get linked merely by sharing "near" or "there".
+        stop_words={"the","there","near","is","are","a","an","to","at","in","on","of","and","my","has","have","with","for","please","issue"}
+        incoming={w for w in norm(description).split() if len(w)>2 and w not in stop_words}
         for r in rows:
-            if norm(r["location"])==norm(data.location) and (norm(r["description"])==norm(data.description) or
-               set(norm(r["description"]).split()) & set(norm(data.description).split())):
-                duplicate=r["ticket"]; break
+            existing={w for w in norm(r["description"]).split() if len(w)>2 and w not in stop_words}
+            same_location=norm(r["location"])==norm(location)
+            overlap=len(incoming & existing)
+            likely_same=(norm(r["description"])==norm(description) or (overlap>=2 and overlap/max(1,min(len(incoming),len(existing)))>=0.6))
+            if same_location and likely_same:
+                duplicate=r["ticket"]
+                break
         ticket="NN-"+secrets.token_hex(3).upper()
         cur=c.execute("""INSERT INTO reports(ticket,user_id,description,language,location,category,department,
                          routing_reason,duplicate_of) VALUES(?,?,?,?,?,?,?,?,?)""",
-                      (ticket,user["id"],data.description,data.language,data.location,category,department,reason,duplicate))
+                      (ticket,user["id"],description,language,location,category,department,reason,duplicate))
         rid=cur.lastrowid
         c.execute("INSERT INTO status_history(report_id,status,note) VALUES(?,?,?)",(rid,"Received","Complaint submitted"))
         row=c.execute("SELECT * FROM reports WHERE id=?",(rid,)).fetchone()
@@ -184,4 +195,6 @@ def update_status(ticket:str,data:StatusIn,user=Depends(current_user)):
 def health():
     return {"ok":True,"service":"NammaNex API","database":"SQLite"}
 
-app.mount("/",StaticFiles(directory=ROOT/"static",html=True),name="static")
+STATIC_DIR = ROOT / "static"
+STATIC_DIR.mkdir(exist_ok=True)
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
